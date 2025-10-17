@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: enhancement-pipeline
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    envVars:
+      - key: ONNX_ONLY_MODE
+        value: true
+      - key: PORT
+        value: 10000
+    healthCheckPath: /
+    disk:
+      name: enhancement-pipeline-disk
+      mountPath: /opt/render/project/src/static/outputs
+      sizeGB: 1
