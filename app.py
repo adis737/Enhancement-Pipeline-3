@@ -9,7 +9,7 @@ from PIL import Image
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 import gc
 
-from udnet_infer import UDNetEnhancer
+from onnx_inference import enhance_image_onnx, create_onnx_session
 
 
 def calculate_uiqm(img_array):
@@ -73,12 +73,16 @@ def calculate_image_metrics(before_img, after_img):
         # Ensure same size
         if before_array.shape != after_array.shape:
             after_array = np.array(
-                after_img_small.resize(before_img_small.size, Image.BICUBIC),
+                after_img_small.resize(
+                    before_img_small.size, Image.BICUBIC
+                ),
                 dtype=np.uint8
             )
 
         # Calculate PSNR
-        psnr = peak_signal_noise_ratio(before_array, after_array, data_range=255)
+        psnr = peak_signal_noise_ratio(
+            before_array, after_array, data_range=255
+        )
 
         # Calculate SSIM
         ssim = structural_similarity(
@@ -114,21 +118,11 @@ def calculate_image_metrics(before_img, after_img):
         }
 
 
-def create_app(device: str = "cpu", gpu_mode: bool = False,
-               onnx_only: bool = True) -> Flask:
+def create_app(onnx_only: bool = True) -> Flask:
     app = Flask(__name__)
 
     # For Render deployment, use ONNX-only mode to save memory
     app.config["ONNX_ONLY_MODE"] = onnx_only
-    
-    if not onnx_only:
-        # Only load PyTorch model if not in ONNX-only mode
-        weights_path = os.path.join("weights", "UDnet.pth")
-        app.config["UDNET_ENHANCER"] = UDNetEnhancer(
-            weights_path=weights_path, device=device, gpu_mode=gpu_mode
-        )
-    else:
-        app.config["UDNET_ENHANCER"] = None
 
     # Jetson demo simulation data
     app.config["JETSON_SIM_DATA"] = {
@@ -169,19 +163,13 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
 
     # ONNX Runtime session (required for ONNX-only mode)
     try:
-        import onnxruntime as ort  # type: ignore
         onnx_path = os.path.join("UDnet_dynamic.onnx")
         if os.path.exists(onnx_path):
-            # Use CPU provider for cloud deployment
-            providers = ["CPUExecutionProvider"]
-            sess = ort.InferenceSession(
-                onnx_path,
-                providers=providers,
-            )
+            sess, input_name, output_name = create_onnx_session(onnx_path)
             app.config["ONNX_SESSION"] = sess
-            app.config["ONNX_INPUT_NAME"] = sess.get_inputs()[0].name
-            app.config["ONNX_OUTPUT_NAME"] = sess.get_outputs()[0].name
-            print(f"✅ ONNX model loaded successfully from {onnx_path}")
+            app.config["ONNX_INPUT_NAME"] = input_name
+            app.config["ONNX_OUTPUT_NAME"] = output_name
+            print(f"ONNX model loaded successfully from {onnx_path}")
         else:
             if onnx_only:
                 raise RuntimeError(
@@ -217,56 +205,30 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
             except Exception:
                 saturation = 1.0
 
-            # Use ONNX model if available, otherwise fall back to PyTorch
+            # Use ONNX model for inference
             if app.config.get("ONNX_SESSION") is not None:
                 # ONNX inference (preferred for cloud deployment)
-                w, h = pil_img.size
-                new_w, new_h = _to_multiple_of_8(w, h)
-                pil_resized = pil_img.resize((new_w, new_h), Image.BICUBIC)
-
-                inp = _preprocess(pil_resized).astype(np.float32)
                 sess = app.config["ONNX_SESSION"]
                 inp_name = app.config["ONNX_INPUT_NAME"]
                 out_name = app.config["ONNX_OUTPUT_NAME"]
-
-                out = sess.run([out_name], {inp_name: inp})[0]
-                out_img = _postprocess(out).resize((w, h), Image.BICUBIC)
                 
-                # Apply post-processing
-                if neutralize_cast:
-                    try:
-                        arr = np.asarray(out_img).astype("float32")
-                        mean = arr.reshape(-1, 3).mean(axis=0) + 1e-6
-                        gray = float(mean.mean())
-                        scale = gray / mean
-                        balanced = (arr * scale).clip(0, 255).astype("uint8")
-                        out_img = Image.fromarray(balanced)
-                    except Exception:
-                        pass
-                if abs(saturation - 1.0) > 1e-3:
-                    try:
-                        from PIL import ImageEnhance as _IE
-                        out_img = _IE.Color(out_img).enhance(max(0.0, saturation))
-                    except Exception:
-                        pass
+                out_img = enhance_image_onnx(
+                    pil_img,
+                    sess,
+                    inp_name,
+                    out_name,
+                    neutralize_cast=neutralize_cast,
+                    saturation=saturation,
+                    max_side=512
+                )
             else:
-                # Fallback to PyTorch (only if not in ONNX-only mode)
+                # No fallback in ONNX-only mode
                 if app.config.get("ONNX_ONLY_MODE", False):
                     raise RuntimeError(
                         "ONNX model not available and ONNX-only mode is enabled"
                     )
-
-                enhancer: UDNetEnhancer = app.config["UDNET_ENHANCER"]
-                if enhancer is None:
+                else:
                     raise RuntimeError("No model available for inference")
-
-                # Memory-safe inference: cap the longest side to 512px
-                out_img = enhancer.enhance_image(
-                    pil_img,
-                    max_side=512,
-                    neutralize_cast=neutralize_cast,
-                    saturation=saturation,
-                )
 
             # Encode both images as base64 PNGs
             def to_b64_png(img: Image.Image) -> str:
@@ -298,23 +260,9 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
             return render_template(
                 "index.html",
                 error_message=f"Enhancement failed: {str(e)}. "
-                             f"Try using a smaller image."
+                f"Try using a smaller image."
             )
 
-    # Helpers for ONNX inference
-    def _to_multiple_of_8(w: int, h: int):
-        return w - (w % 8), h - (h % 8)
-
-    def _preprocess(pil: Image.Image):
-        import numpy as np  # local import
-        arr = (np.asarray(pil.convert("RGB"), dtype=np.float32) / 255.0)
-        chw = np.transpose(arr, (2, 0, 1))
-        return np.expand_dims(chw, 0).astype("float32")
-
-    def _postprocess(out):
-        import numpy as np  # local import
-        out = np.clip(out[0].transpose(1, 2, 0), 0.0, 1.0)
-        return Image.fromarray((out * 255.0).round().astype("uint8"))
 
     # ---- Video helpers ----
     def _ensure_static_outputs() -> str:
@@ -415,50 +363,30 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
             pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             pil_in = _prep_frame_for_model(pil, max_side=max_side)
 
-            # Enhance - prioritize ONNX for cloud deployment
+            # Enhance using ONNX
             if app.config.get("ONNX_SESSION") is not None:
                 # Always use ONNX if available (preferred for cloud)
                 sess = app.config["ONNX_SESSION"]
                 inp_name = app.config["ONNX_INPUT_NAME"]
                 out_name = app.config["ONNX_OUTPUT_NAME"]
-                inp = _preprocess(pil_in)
-                out = sess.run([out_name], {inp_name: inp})[0]
-                out_pil = _postprocess(out)
                 
-                # Apply post-processing
-                if neutralize_cast:
-                    try:
-                        arr = np.asarray(out_pil).astype("float32")
-                        mean = arr.reshape(-1, 3).mean(axis=0) + 1e-6
-                        gray = float(mean.mean())
-                        scale = gray / mean
-                        balanced = (arr * scale).clip(0, 255).astype("uint8")
-                        out_pil = Image.fromarray(balanced)
-                    except Exception:
-                        pass
-                if abs(saturation - 1.0) > 1e-3:
-                    try:
-                        from PIL import ImageEnhance as _IE
-                        out_pil = _IE.Color(out_pil).enhance(max(0.0, saturation))
-                    except Exception:
-                        pass
+                out_pil = enhance_image_onnx(
+                    pil_in,
+                    sess,
+                    inp_name,
+                    out_name,
+                    neutralize_cast=neutralize_cast,
+                    saturation=saturation,
+                    max_side=max_side
+                )
             else:
-                # Fallback to PyTorch (only if not in ONNX-only mode)
+                # No fallback in ONNX-only mode
                 if app.config.get("ONNX_ONLY_MODE", False):
                     raise RuntimeError(
                         "ONNX model not available and ONNX-only mode is enabled"
                     )
-
-                enhancer: UDNetEnhancer = app.config["UDNET_ENHANCER"]
-                if enhancer is None:
+                else:
                     raise RuntimeError("No model available for inference")
-
-                out_pil = enhancer.enhance_image(
-                    pil_in,
-                    max_side=None,
-                    neutralize_cast=neutralize_cast,
-                    saturation=saturation,
-                )
 
             # Resize back to original uploaded frame size for temporal
             # consistency in the output
@@ -538,39 +466,19 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
         except Exception:
             saturation = 1.0
 
-        # Resize to multiple-of-8 for the network
-        w, h = pil_img.size
-        new_w, new_h = _to_multiple_of_8(w, h)
-        pil_proc = pil_img.resize((new_w, new_h), resample=Image.BICUBIC)
-
         # Run ONNX inference
         sess = app.config["ONNX_SESSION"]
         inp_name = app.config["ONNX_INPUT_NAME"]
         out_name = app.config["ONNX_OUTPUT_NAME"]
-        inp = _preprocess(pil_proc)
-        out = sess.run([out_name], {inp_name: inp})[0]
-        out_pil = _postprocess(out)
-        out_pil = out_pil.resize((w, h), resample=Image.BICUBIC)
-
-        # Optional post-processing similar to PyTorch path
-        if neutralize_cast:
-            try:
-                # simple gray-world balance
-                import numpy as np  # local import
-                arr = np.asarray(out_pil).astype("float32")
-                mean = arr.reshape(-1, 3).mean(axis=0) + 1e-6
-                gray = float(mean.mean())
-                scale = gray / mean
-                balanced = (arr * scale).clip(0, 255).astype("uint8")
-                out_pil = Image.fromarray(balanced)
-            except Exception:
-                pass
-        if abs(saturation - 1.0) > 1e-3:
-            try:
-                from PIL import ImageEnhance as _IE
-                out_pil = _IE.Color(out_pil).enhance(max(0.0, saturation))
-            except Exception:
-                pass
+        
+        out_pil = enhance_image_onnx(
+            pil_img,
+            sess,
+            inp_name,
+            out_name,
+            neutralize_cast=neutralize_cast,
+            saturation=saturation
+        )
 
         def to_b64_png(img: Image.Image) -> str:
             buf = io.BytesIO()
@@ -638,11 +546,6 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
             # Always use ONNX model for Jetson simulation
             if app.config.get("ONNX_SESSION"):
                 # ONNX inference (Jetson simulation)
-                w, h = pil_img.size
-                new_w, new_h = _to_multiple_of_8(w, h)
-                pil_resized = pil_img.resize((new_w, new_h), Image.BICUBIC)
-                
-                inp = _preprocess(pil_resized).astype(np.float32)
                 sess = app.config["ONNX_SESSION"]
                 inp_name = app.config["ONNX_INPUT_NAME"]
                 out_name = app.config["ONNX_OUTPUT_NAME"]
@@ -650,28 +553,25 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
                 # Simulate Jetson processing time
                 import time
                 start_time = time.time()
-                out = sess.run([out_name], {inp_name: inp})[0]
+                out_pil = enhance_image_onnx(
+                    pil_img,
+                    sess,
+                    inp_name,
+                    out_name
+                )
                 processing_time = (time.time() - start_time) * 1000  # ms
-                
-                out_pil = _postprocess(out).resize((w, h), Image.BICUBIC)
                 model_type = "ONNX (Jetson Simulation)"
             else:
                 # No fallback in ONNX-only mode
                 if app.config.get("ONNX_ONLY_MODE", False):
                     return jsonify({
-                        "error": "ONNX model not available and ONNX-only mode is enabled"
+                        "error": "ONNX model not available and ONNX-only "
+                        "mode is enabled"
                     }), 500
-
-                # Fallback to PyTorch (only if not in ONNX-only mode)
-                enhancer = app.config["UDNET_ENHANCER"]
-                if enhancer is None:
+                else:
                     return jsonify({
                         "error": "No model available for inference"
                     }), 500
-
-                out_pil = enhancer.enhance_image(pil_img)
-                processing_time = 50.0  # Simulated time
-                model_type = "PyTorch (Fallback)"
             
             # Convert to base64 for display
             def to_b64_png(pil):
@@ -686,7 +586,10 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
             sim_data = app.config["JETSON_SIM_DATA"]
             sim_data.update({
                 "inference_time": round(processing_time, 1),
-                "current_fps": round(1000 / processing_time, 1) if processing_time > 0 else 0,
+                "current_fps": (
+                    round(1000 / processing_time, 1)
+                    if processing_time > 0 else 0
+                ),
                 "processed_frames": sim_data["processed_frames"] + 1,
                 "deployment_status": "Processing Complete"
             })
@@ -697,7 +600,10 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
                 "after": after_b64,
                 "processing_time": processing_time,
                 "model_type": model_type,
-                "fps": round(1000 / processing_time, 1) if processing_time > 0 else 0
+                "fps": (
+                    round(1000 / processing_time, 1)
+                    if processing_time > 0 else 0
+                )
             })
             
         except Exception as e:
@@ -733,15 +639,23 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
         )
 
         # Calculate additional metrics
-        cpu_usage = (20 + (current_fps / device_specs["max_fps"]) * 30 +
-                     np.random.normal(0, 5))
-        gpu_utilization = (15 + (current_fps / device_specs["max_fps"]) * 40 +
-                           np.random.normal(0, 3))
+        cpu_usage = (
+            20 + (current_fps / device_specs["max_fps"]) * 30 +
+            np.random.normal(0, 5)
+        )
+        gpu_utilization = (
+            15 + (current_fps / device_specs["max_fps"]) * 40 +
+            np.random.normal(0, 3)
+        )
         latency_p95 = inference_time * (1.2 + np.random.normal(0, 0.1))
         # Assuming 1080p RGB
-        throughput_mbps = (current_fps * 1920 * 1080 * 3 * 8) / (1024 * 1024)
-        battery_life_hours = ((device_specs["base_power"] * 2) / power_consumption
-                              if power_consumption > 0 else 0)
+        throughput_mbps = (
+            (current_fps * 1920 * 1080 * 3 * 8) / (1024 * 1024)
+        )
+        battery_life_hours = (
+            (device_specs["base_power"] * 2) / power_consumption
+            if power_consumption > 0 else 0
+        )
         
         sim_data.update({
             "current_fps": round(current_fps, 1),
@@ -757,9 +671,13 @@ def create_app(device: str = "cpu", gpu_mode: bool = False,
             "throughput_mbps": round(throughput_mbps, 1),
             "battery_life_hours": round(battery_life_hours, 1),
             "deployment_status": "Running" if sim_data["is_running"] else "Ready",
-            "tensorrt_optimized": current_fps > device_specs["max_fps"] * 0.8,
-            "quantization": ("INT8" if current_fps > device_specs["max_fps"] * 0.9
-                            else "FP32")
+            "tensorrt_optimized": (
+                current_fps > device_specs["max_fps"] * 0.8
+            ),
+            "quantization": (
+                "INT8" if current_fps > device_specs["max_fps"] * 0.9
+                else "FP32"
+            )
         })
 
     def jetson_simulation_worker():
@@ -786,20 +704,13 @@ if __name__ == "__main__":
     onnx_only = os.getenv("ONNX_ONLY_MODE", "true").lower() == "true"
 
     if onnx_only:
-        print("🌐 Cloud deployment mode: Using ONNX-only inference")
-        device = "cpu"
-        gpu_mode = False
+        print("Cloud deployment mode: Using ONNX-only inference")
     else:
-        # Auto-select CPU if CUDA not available
-        try:
-            import torch
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
-            gpu_mode = device.startswith("cuda")
-        except ImportError:
-            device = "cpu"
-            gpu_mode = False
+        print(
+            "Warning: ONNX-only mode is recommended for cloud deployment"
+        )
 
-    app = create_app(device=device, gpu_mode=gpu_mode, onnx_only=onnx_only)
+    app = create_app(onnx_only=onnx_only)
 
     # Get port from environment variable (for Render)
     port = int(os.getenv("PORT", 5000))
